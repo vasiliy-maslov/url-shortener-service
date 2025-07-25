@@ -1,0 +1,7 @@
+*.exe
+/url-shortener
+/client
+/subscriber
+.vscode/
+.idea/
+*:Zone.Identifier

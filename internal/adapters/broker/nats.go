@@ -4,10 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
+	"log/slog"
+
+	"url-shortener/internal/core/ports"
 
 	"github.com/nats-io/nats.go"
-	"url-shortener/internal/core/ports"
 )
 
 const (
@@ -17,18 +18,19 @@ const (
 
 // NatsPublisher - это адаптер, реализующий порт AnalyticsPublisher для NATS.
 type NatsPublisher struct {
-	conn *nats.Conn
+	conn   *nats.Conn
+	logger *slog.Logger
 }
 
 // NewNatsPublisher создает новый экземпляр адаптера.
-func NewNatsPublisher(url string) (*NatsPublisher, error) {
+func NewNatsPublisher(url string, logger *slog.Logger) (*NatsPublisher, error) {
 	// Подключаемся к NATS-серверу.
 	conn, err := nats.Connect(url)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to nats: %w", err)
 	}
 
-	log.Println("Successfully connected to NATS server")
+	logger.Info("Successfully connected to NATS server")
 	return &NatsPublisher{conn: conn}, nil
 }
 
@@ -55,7 +57,7 @@ func (p *NatsPublisher) PublishClickEvent(ctx context.Context, event ports.Click
 	}
 
 	// Для отладки
-	log.Printf("Published click event for alias '%s' to subject '%s'", event.Alias, clickEventsSubject)
+	p.logger.Debug("Published click event for alias '%s' to subject '%s'", slog.String("alias", event.Alias), slog.String("subject", clickEventsSubject))
 
 	return nil
 }

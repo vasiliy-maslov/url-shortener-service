@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log"
+	"log/slog"
 	"net/http"
 	"time"
 	"url-shortener/internal/adapters/storage/in_memory" // Нам нужны ошибки этого пакета
@@ -16,19 +16,23 @@ type URLHandler struct {
 	// Он зависит от ИНТЕРФЕЙСА сервиса, а не от конкретной реализации.
 	service   ports.URLService
 	publisher ports.AnalyticsPublisher
+	logger    *slog.Logger
 }
 
 // NewURLHandler - конструктор для хендлера.
-func NewURLHandler(service ports.URLService, publisher ports.AnalyticsPublisher) *URLHandler {
+func NewURLHandler(service ports.URLService, publisher ports.AnalyticsPublisher, logger *slog.Logger) *URLHandler {
 	return &URLHandler{
 		service:   service,
 		publisher: publisher,
+		logger:    logger,
 	}
 }
 
 // CreateShortURL - метод для обработки POST-запросов на создание короткой ссылки.
 func (h *URLHandler) CreateShortURL(w http.ResponseWriter, r *http.Request) {
-	log.Printf("Received request on CreateShortURL: Method=%s, Path=%s", r.Method, r.URL.Path)
+	h.logger.Info("Received request on CreateShortURL",
+		slog.String("method", r.Method),
+		slog.String("path", r.URL.Path))
 
 	// Определяем структуру для декодирования входящего JSON.
 	var requestBody struct {
@@ -59,7 +63,7 @@ func (h *URLHandler) CreateShortURL(w http.ResponseWriter, r *http.Request) {
 func (h *URLHandler) Redirect(w http.ResponseWriter, r *http.Request) {
 	// Получаем алиас из пути запроса.
 	alias := r.PathValue("alias")
-	log.Printf("Extracted alias: '%s'", alias)
+	h.logger.Info("Extracted alias", slog.String("alias", alias))
 
 	// Вызываем метод ядра для получения URL.
 	url, err := h.service.Get(r.Context(), alias)
@@ -80,10 +84,9 @@ func (h *URLHandler) Redirect(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if err := h.publisher.PublishClickEvent(context.Background(), event); err != nil {
-			log.Printf("ERROR: Failed to publish click event: %v", err)
+			h.logger.Error("ERROR: Failed to publish click event", slog.Any("error", err))
 		}
 	}()
 
-	// Выполняем редирект.
 	http.Redirect(w, r, url.Original, http.StatusFound)
 }

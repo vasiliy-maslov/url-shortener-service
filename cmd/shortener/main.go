@@ -1,102 +1,153 @@
 package main
 
 import (
-	"log"
-	"net" // Пакет для работы с сетью (net.Listen)
+	"context"
+	"errors"
+	"log/slog"
+	"net"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 	"url-shortener/internal/adapters/broker"
 	"url-shortener/internal/adapters/cache"
-	grpcadapter "url-shortener/internal/adapters/grpc" // Наш gRPC адаптер
+	grpcadapter "url-shortener/internal/adapters/grpc"
 	httpadapter "url-shortener/internal/adapters/http"
 	"url-shortener/internal/adapters/storage/cached_repo"
 	"url-shortener/internal/adapters/storage/postgres"
 	"url-shortener/internal/core/services"
-	shortener_v1 "url-shortener/internal/gen/shortener/v1" // Сгенерированный код
+	shortener_v1 "url-shortener/internal/gen/shortener/v1"
 
-	"google.golang.org/grpc" // Пакет gRPC
+	"google.golang.org/grpc"
 )
 
 func main() {
-	// =========== СБОРКА ПРИЛОЖЕНИЯ (Dependency Injection) ===========
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	slog.SetDefault(logger)
 
 	dsn := os.Getenv("POSTGRES_DSN")
 	if dsn == "" {
-		log.Fatal("POSTGRES_DSN environment variable is not set")
+		slog.Error("POSTGRES_DSN environment variable is not set")
+		os.Exit(1)
 	}
 
 	redisAddr := os.Getenv("REDIS_ADDR")
 	if redisAddr == "" {
-		log.Fatal("REDIS_ADDR environment variable is not set")
+		slog.Error("REDIS_ADDR environment variable is not set")
+		os.Exit(1)
 	}
 
 	natsURL := os.Getenv("NATS_URL")
 	if natsURL == "" {
-		log.Fatal("NATS_URL environment variable is not set")
+		slog.Error("NATS_URL environment variable is not set")
+		os.Exit(1)
+	}
+
+	httpAddr := os.Getenv("HTTP_ADDR")
+	if httpAddr == "" {
+		httpAddr = ":8080"
+	}
+
+	grpcAddr := os.Getenv("GRPC_ADDR")
+	if grpcAddr == "" {
+		grpcAddr = ":8081"
 	}
 
 	postgresRepo, err := postgres.NewPostgresRepository(dsn)
 	if err != nil {
-		log.Fatalf("Failed to initialize postgres repository: %v", err)
+		slog.Error("Failed to initialize postgres repository", slog.Any("error", err))
+		os.Exit(1)
 	}
 	defer postgresRepo.Close()
 
 	redisCache, err := cache.NewRedisCache(redisAddr)
 	if err != nil {
-		log.Fatalf("Failed to initialize redis cache: %v", err)
+		slog.Error("Failed to initialize redis cache", slog.Any("error", err))
+		os.Exit(1)
 	}
 	defer redisCache.Close()
 
-	cachingRepo := cached_repo.NewCachingRepository(postgresRepo, redisCache, 5*time.Minute) // Кэш на 5 минут
+	cachingRepoLogger := logger.With(slog.String("component", "caching_repo"))
+	cachingRepo := cached_repo.NewCachingRepository(postgresRepo, redisCache, 5*time.Minute, cachingRepoLogger)
 
-	publisher, err := broker.NewNatsPublisher(natsURL)
+	natsLogger := logger.With(slog.String("component", "nats"))
+	publisher, err := broker.NewNatsPublisher(natsURL, natsLogger)
 	if err != nil {
-		log.Fatalf("Failed to initialize nats broker: %v", err)
+		slog.Error("Failed to initialize nats broker", slog.Any("error", err))
 	}
 	defer publisher.Close()
 
 	service := services.NewURLService(cachingRepo)
-	handler := httpadapter.NewURLHandler(service, publisher) // Создаем хендлер
-	// --- Инициализация gRPC-адаптера ---
-	grpcServer := grpcadapter.NewGrpcServer(service)
 
-	// =========== НАСТРОЙКА HTTP-СЕРВЕРА ===========
+	httpHandlerLogger := logger.With(slog.String("component", "http_handler"))
+	handler := httpadapter.NewURLHandler(service, publisher, httpHandlerLogger)
 
+	// --- Создаем адаптер для gRPC ---
+	grpcAdapter := grpcadapter.NewGrpcServer(service)
+
+	// --- Создаем экземпляр gRPC сервера ---
+	// Мы создаем его здесь, чтобы он был виден в main.
+	grpcSrv := grpc.NewServer()
+
+	// Регистрируем наш адаптер на этом сервере.
+	shortener_v1.RegisterURLShortenerServer(grpcSrv, grpcAdapter)
+
+	// --- Создаем HTTP сервер ---
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /create", handler.CreateShortURL)
+	mux.HandleFunc("GET /redirect/{alias}", handler.Redirect)
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		w.Write([]byte("OK"))
+	})
+
+	httpServer := &http.Server{
+		Addr:    httpAddr,
+		Handler: mux,
+	}
+
+	// --- Запускаем серверы в горутинах ---
 	go func() {
-		// Создаем TCP-слушатель на порту 8081
-		lis, err := net.Listen("tcp", ":8081")
+		lis, err := net.Listen("tcp", grpcAddr)
 		if err != nil {
-			log.Fatalf("Failed to listen for gRPC: %v", err)
+			slog.Error("Failed to listen for gRPC", slog.Any("error", err))
+			os.Exit(1)
 		}
-
-		// Создаем новый gRPC-сервер.
-		s := grpc.NewServer()
-
-		// Регистрируем наш адаптер как реализацию сервиса.
-		shortener_v1.RegisterURLShortenerServer(s, grpcServer)
-
-		log.Println("Starting gRPC server on :8081")
-		// Запускаем gRPC-сервер на нашем слушателе.
-		// Это блокирующая операция.
-		if err := s.Serve(lis); err != nil {
-			log.Fatalf("Failed to serve gRPC: %v", err)
+		slog.Info("Starting gRPC server", slog.String("addr", grpcAddr))
+		if err := grpcSrv.Serve(lis); err != nil {
+			slog.Error("gRPC server stopped with error", slog.Any("error", err))
 		}
 	}()
 
-	// Создаем новый роутер (mux).
-	// Использование http.NewServeMux() вместо http.DefaultServeMux - хорошая практика.
-	mux := http.NewServeMux()
+	go func() {
+		slog.Info("Starting HTTP server", slog.String("addr", httpAddr))
+		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("HTTP server stopped with error", slog.Any("error", err))
+			os.Exit(1)
+		}
+	}()
 
-	// Регистрируем наши обработчики.
-	mux.HandleFunc("POST /create", handler.CreateShortURL)
-	mux.HandleFunc("GET /redirect/{alias}", handler.Redirect) // Go 1.22+
-	// Для старых версий Go: mux.HandleFunc("/redirect/", handler.Redirect)
+	// --- Логика Graceful Shutdown ---
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
 
-	log.Println("Starting server on :8080")
+	<-ctx.Done() // Ждем сигнала
 
-	// Запускаем сервер.
-	if err := http.ListenAndServe(":8080", mux); err != nil {
-		log.Fatalf("Failed to start server: %v", err)
+	slog.Info("Shutdown signal received, starting graceful shutdown")
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	grpcSrv.GracefulStop()
+	slog.Info("gRPC server stopped")
+
+	// Останавливаем HTTP сервер
+	if err := httpServer.Shutdown(shutdownCtx); err != nil {
+		slog.Error("HTTP server shutdown failed", slog.Any("error", err))
+	} else {
+		slog.Info("HTTP server stopped gracefully")
 	}
+
+	slog.Info("Application shut down complete")
 }

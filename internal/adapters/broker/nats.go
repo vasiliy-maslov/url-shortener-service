@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"url-shortener/internal/core/ports"
 
@@ -14,24 +15,47 @@ import (
 const (
 	// Определим тему, в которую будем публиковать события.
 	clickEventsSubject = "clicks.events"
+	streamName         = "CLICKS"
 )
 
 // NatsPublisher - это адаптер, реализующий порт AnalyticsPublisher для NATS.
 type NatsPublisher struct {
-	conn   *nats.Conn
-	logger *slog.Logger
+	conn *nats.Conn
+	js   nats.JetStreamContext
+	log  *slog.Logger
 }
 
 // NewNatsPublisher создает новый экземпляр адаптера.
-func NewNatsPublisher(url string, logger *slog.Logger) (*NatsPublisher, error) {
+func NewNatsPublisher(url string, log *slog.Logger) (*NatsPublisher, error) {
 	// Подключаемся к NATS-серверу.
 	conn, err := nats.Connect(url)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to nats: %w", err)
 	}
 
-	logger.Info("Successfully connected to NATS server")
-	return &NatsPublisher{conn: conn}, nil
+	log.Info("Successfully connected to NATS server")
+
+	time.Sleep(2 * time.Second)
+
+	js, err := conn.JetStream()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get jetstream context: %w", err)
+	}
+
+	stream, _ := js.StreamInfo(streamName)
+
+	if stream == nil {
+		log.Info("Creating NATS stream", slog.String("stream_name", streamName))
+		_, err := js.AddStream(&nats.StreamConfig{
+			Name:     streamName,
+			Subjects: []string{clickEventsSubject},
+		})
+		if err != nil {
+			return nil, fmt.Errorf("failed to create nats stream: %w", err)
+		}
+	}
+
+	return &NatsPublisher{conn: conn, js: js, log: log}, nil
 }
 
 // Close закрывает соединение с NATS.
@@ -52,12 +76,13 @@ func (p *NatsPublisher) PublishClickEvent(ctx context.Context, event ports.Click
 	// Публикуем сообщение в NATS.
 	// Publish - это операция "fire and forget" (отправил и забыл).
 	// Она не ждет подтверждения от сервера, поэтому очень быстрая.
-	if err := p.conn.Publish(clickEventsSubject, data); err != nil {
-		return fmt.Errorf("failed to publish click event to nats: %w", err)
+	_, err = p.js.Publish(clickEventsSubject, data)
+	if err != nil {
+		return fmt.Errorf("failed to publish click event to jetstream: %w", err)
 	}
 
 	// Для отладки
-	p.logger.Debug("Published click event for alias '%s' to subject '%s'", slog.String("alias", event.Alias), slog.String("subject", clickEventsSubject))
+	p.log.Debug("Published click event for alias '%s' to subject '%s'", slog.String("alias", event.Alias), slog.String("subject", clickEventsSubject))
 
 	return nil
 }

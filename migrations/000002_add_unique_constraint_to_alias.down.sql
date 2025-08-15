@@ -1,0 +1,1 @@
+ALTER TABLE urls DROP CONSTRAINT urls_alias_unique;
